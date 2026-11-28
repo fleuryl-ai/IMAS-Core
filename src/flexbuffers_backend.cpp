@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 #define ENDIAN_MARKER_VALUE uint32_t(0x01020304)
@@ -133,6 +134,7 @@ std::pair<int, int> FlexbuffersBackend::getVersion(DataEntryContext* ctx) {
 
 void FlexbuffersBackend::openPulse(DataEntryContext* ctx, int mode) {
     _cur_ctxid.push(ctx->getUid());
+    _serialize_action_started = false;
 
     _serializing = (mode != OPEN_PULSE);
 
@@ -146,6 +148,7 @@ void FlexbuffersBackend::openPulse(DataEntryContext* ctx, int mode) {
 }
 
 void FlexbuffersBackend::closePulse(DataEntryContext* ctx, int mode) {
+    _serialize_action_started = false;
     // clear buffers
     if (_builder) _builder->Clear();
     _buffer.clear();
@@ -157,11 +160,14 @@ void FlexbuffersBackend::beginAction(OperationContext* ctx) {
     _cur_ctxid.push(ctx->getUid());
 
     if (_serializing) {
+        if (!_builder)
+            throw ALBackendException("Serializing, but no builder available", LOG);
         _builder->Clear();
         // start a vector to store the IDS children in
         _start_vector();
         uint32_t endian_marker = ENDIAN_MARKER_VALUE;
         _builder->Blob(reinterpret_cast<void*>(&endian_marker), 4);
+        _serialize_action_started = true;
     } else {
         auto root = flexbuffers::GetRoot(_buffer);
         _push_element_map(root.AsVector());
@@ -288,6 +294,11 @@ void FlexbuffersBackend::writeData(
                 LOG
             );
         }
+        if (*size <= 0)
+            throw ALBackendException(
+                "Serialize Backend: <buffer> size must be positive, got " + std::to_string(*size),
+                LOG
+            );
         _buffer = std::vector<uint8_t>(buffer, buffer + (*size));
         return;
     }
@@ -341,13 +352,44 @@ int FlexbuffersBackend::readData(
     if (fieldname == "<buffer>") {
         if (!_builder)
             throw ALBackendException("Reading <buffer>, but no builder available", LOG);
+        // Finish() assumes the builder stack holds a completed root value.
+        // A builder that never saw a serializing action has an empty stack
+        // and Finish() reads out of bounds (segfault). This happens when
+        // the HLI put() of an empty/undefined IDS quits before writing
+        // anything ("IDS is found to be EMPTY ... PUT quits with no action").
+        if (!_serialize_action_started)
+            throw ALBackendException(
+                "Reading <buffer>, but no serialized data was produced "
+                "(no data was put into the serialization action; the IDS "
+                "is probably empty or undefined)",
+                LOG
+            );
         _builder->Finish();
         auto & buffer = _builder->GetBuffer();
+        // The size of the buffer is conveyed to the caller through the
+        // 32-bit int of the al_read_data API; refuse it explicitly rather
+        // than serving a truncated (wrapped) size.
+        const std::size_t total = buffer.size() + 1;
+        if (total > (std::size_t)std::numeric_limits<int>::max()) {
+            throw ALBackendException(
+                "Serialized buffer of " + std::to_string(total)
+                + " bytes exceeds the " + std::to_string((std::size_t)std::numeric_limits<int>::max())
+                + "-byte (32-bit int) size limit of the al_read_data API",
+                LOG
+            );
+        }
         *datatype = CHAR_DATA;
         *dim = 1;
-        *size = buffer.size() + 1;
+        *size = (int)total;
         // allocate C memory for the data:
-        int8_t *tmp = reinterpret_cast<int8_t *>(malloc(*size));
+        int8_t *tmp = reinterpret_cast<int8_t *>(malloc(total));
+        if (!tmp) {
+            throw ALBackendException(
+                "Failed to allocate " + std::to_string(total)
+                + " bytes for the serialized buffer",
+                LOG
+            );
+        }
         tmp[0] = static_cast<int8_t>(FLEXBUFFERS_SERIALIZER_PROTOCOL);
         memcpy(tmp + 1, buffer.data(), buffer.size());
         // Assign to data

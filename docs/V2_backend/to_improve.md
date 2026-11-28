@@ -2214,5 +2214,52 @@ valeurs (`readDataByIndex`) : `group/0/name` se lit correctement, seul le dimens
   `calorimetry`-like, `group` 19 éléments dont seul `group[0].name` rempli ; phases v1
   (référence) et v2, attendu 19 dans les deux.
 
-À faire : relancer la campagne de fidélité 65782 en lecture 2.0 (les 55 digests) pour
-fermer les 4 lignes restantes.
+La campagne a été relancée (2026-11-28) : 54/54 lignes tripartites identiques (les 4
+lignes du gap y figurent, `delta_v2=0`), à l'exception de la ligne `core_profiles occ 0`
+qui crashait (exit 139) sur les trois jambes — défaut documenté au point 34.
+
+## 34. `FlexbuffersBackend::readData("<buffer>")` — deux SIGSEGV sur IDS grand/vide (2026-11-28)
+
+**Symptôme** : la ligne `core_profiles occ 0` du tir 65782 (fichier source 1,165,101,238 B)
+crashe en SIGSEGV (exit 139) dans `Ids::serialize()` binaire, **sur les trois jambes**
+(src archive 1.0, v1, v2) — alors que `get()` (defined=1 en 2.0, RSS pic 7,1 Go) et le dump
+ASCII passent.
+
+**Causes** (deux chemins, même fonction, mesurés au run instrumenté `benchmark_get_65782/`) :
+
+1. **Builder inutilisé** (jambes src/v1) : en 1.0, `ids_properties/homogeneous_time` est
+   indéfini → le `put()` généré du HLI quitte avec « IDS is found to be EMPTY … PUT quits
+   with no action » **avant d'avoir écrit quoi que ce soit** (retourne 0 = succès) →
+   `readData("<buffer>")` appelle `flexbuffers::Builder::Finish()` sur un builder jamais
+   utilisé → `stack_[0]` sur un `std::vector` vide → déréférencement null → SIGSEGV.
+   (État constaté au crash : `buf_` vide capacité 1 Mio, `stack_` vide, zéro appel
+   `openPulse`/`writeData`.)
+2. **Taille > INT_MAX** (jambe v2) : le buffer sérialisé mesure 2 147 776 631 B ;
+   `*size = buffer.size() + 1` (2 147 776 637) **dépasse `int` (2 147 483 647)** et wrappe
+   en négatif → `malloc(négatif → size_t énorme)` → NULL → `tmp[0] = …` → SIGSEGV.
+   La ligne digestait encore le 2026-11-27 (payload < int) ; le correctif du point 33
+   (materialisation des éléments AoS vides) l'a fait passer le seuil de ~294 kB.
+
+**Correctif** (`src/flexbuffers_backend.cpp`, sans toucher au HLI) :
+- `readData("<buffer>")` : refus nommé si aucune action de sérialisation n'a démarré
+  (drapeau `_serialize_action_started`, posé dans `beginAction`, remis à zéro dans
+  `openPulse`/`closePulse`) au lieu d'un `Finish()` sur stack vide ;
+- `readData("<buffer>")` : refus nommé si `buffer.size() + 1 > INT_MAX` (limite de l'API
+  `al_read_data(int *size)`) au lieu d'un wrap en négatif ; contrôle de `malloc` →
+  refus nommé en cas d'échec d'allocation (précédemment : pointeur NULL non vérifié) ;
+- `writeData("<buffer>")` : refus nommé si `*size <= 0` (chemin symétrique, désérialisation).
+
+**Après** (mesuré, jambe v2) : `al_read_data("<buffer>")` renvoie
+`ALBackendException « Serialized buffer of 2147776637 bytes exceeds the 2147483647-byte
+(32-bit int) size limit of the al_read_data API »` ; le HLI logue l'erreur et renvoie une
+sérialisation vide ; **plus aucun SIGSEGV** sur les trois jambes.
+
+**Test de référence** (`tests/test_flexbuffers_empty_buffer.cpp`, câblé dans
+`tests/CMakeLists.txt`) : lecture `<buffer>` d'un backend de sérialisation inutilisé →
+doit échouer proprement (crashait avant), puis path normal petit write + lecture
+`<buffer>` → doit fonctionner (byte de protocole).
+
+**Limite fonctionnelle restante** (hors périmètre) : l'API C `al_read_data`/`al_write_data`
+convoient la taille via un `int` (32 bits) — un payload > 2 Go **ne peut pas être
+transporté** par `serialize()`/`deserialize()` quelle que soit la robustesse du backend ;
+un transport 64-bit exigerait une extension d'API (nouvelles fonctions `size_t`) + HLI.

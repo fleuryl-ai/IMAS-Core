@@ -22,7 +22,7 @@
 class IMAS_CORE_LIBRARY_API FlexbuffersBackend : public Backend
 {
   public:
-    FlexbuffersBackend() {};
+    FlexbuffersBackend() : _serialize_action_started(false) {};
     virtual ~FlexbuffersBackend() {};
 
     // Implement Backend functions
@@ -69,6 +69,10 @@ class IMAS_CORE_LIBRARY_API FlexbuffersBackend : public Backend
     // Attributes for serializing
     /* Flexbuffer builder for serializing */
     std::unique_ptr<flexbuffers::Builder> _builder;
+    /* True once a serialization action started on this builder, so that
+     * Builder::Finish() (which assumes a non-empty builder stack) is only
+     * ever called on a builder that was actually used. */
+    bool _serialize_action_started;
     /* Track start positions of opened vectors, required for ending them */
     std::stack<std::size_t> _vector_starts;
 
