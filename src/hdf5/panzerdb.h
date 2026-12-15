@@ -369,6 +369,15 @@ private:
     // the PANZER_FLUSH_EVERY environment variable (1 = the historical behaviour).
     size_t swmr_flush_every = 1;
     size_t swmr_flushes_since_barrier = 0;
+
+    // Bounded payload buffers: when the total pending bytes across the data_raw_*
+    // payload buffers reach this threshold, flushPayloadBuffers() writes them to
+    // their datasets (payload only — the index commit, path table, spans and SWMR
+    // barriers stay with the final flush()). This bounds the writer's memory during
+    // a big one-shot put() to ~threshold instead of the whole payload (the tree
+    // plus a full payload copy exceeded the 32 GiB cgroup at 80000x2000).
+    // 0 = unbounded (historical behaviour). Seeded from PANZER_BUFFER_FLUSH_MIB.
+    size_t buffer_flush_threshold_bytes = 256u << 20;
     /// The file THIS engine opened (filename constructor), kept open for its whole
     /// lifetime even when init() descends into the group holding /index: closing it
     /// is this engine's job, and leaving it registered makes HDF5 segfault at
@@ -428,6 +437,22 @@ private:
      *       that append offsets (disk_size_* + in-memory buffer size) stay correct.
      */
     void updateDiskSizes();
+
+    /**
+     * @brief Writes every non-empty data_raw_* payload buffer to its dataset at the
+     *        current extent, advances the disk_size_* cursors and clears the buffers.
+     * @note Payload ONLY (the bounded-payload partial flush): index_buffer — the
+     *       commit marker — paths_buffer, path_text_buffer, list spans,
+     *       leaves_cache_valid and the SWMR barrier are left to flush(). A crash
+     *       after a partial flush can only leave unindexed payload slack, the same
+     *       invariant flush() documents. Offsets stay correct by induction: every
+     *       element's physical position is disk_size_* + buffer index, and a partial
+     *       flush advances disk_size_* by exactly what it wrote (append-only).
+     */
+    void flushPayloadBuffers();
+
+    /// Total pending bytes across the eight payload buffers (O(1)); the partial-flush trigger quantity.
+    size_t payload_buffer_bytes() const;
 
     std::unordered_map<std::string, uint64_t> aos_time_counters;
     // Snapshot of aos_time_counters taken AFTER restoreTimeContext() (i.e. the

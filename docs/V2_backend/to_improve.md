@@ -2263,3 +2263,70 @@ doit échouer proprement (crashait avant), puis path normal petit write + lectur
 convoient la taille via un `int` (32 bits) — un payload > 2 Go **ne peut pas être
 transporté** par `serialize()`/`deserialize()` quelle que soit la robustesse du backend ;
 un transport 64-bit exigerait une extension d'API (nouvelles fonctions `size_t`) + HLI.
+
+## 35. `put()` one-shot 80000×2000 : les tampons payload PanzerDB croissent sans borne — SIGKILL sous le plafond cgroup de 32 Gi ; bornés par flush partiel à seuil (2026-12-14)
+
+**Symptôme** : le `put()` one-shot sur 80 000 tranches × 2 000 points (payload 10,73 GiB,
+`core_profiles` synthétique) est tué par SIGKILL à 26,4 GiB anon — plafond cgroup per-user
+de 32,00 GiB (mesuré 2026-11-13, revérifié 2026-11-23). Le fichier reste à 0 Ko. Les
+géométries plus petites passent (8000×2000 : pic 3 322 528 kB, put 18,39 s), mais la
+décomposition mesurée (arbre ≈ 1,11 × payload ; pic = arbre + (1,47–1,84) × payload)
+extrapole à 27,7–31,7 Go sur la cible — au-dessus du plafond. Détail :
+`IMAS-Cpp/analyse_memoire_put_one_shot_V2_2026-12-14/rapport_put_one_shot_V2_memoire_2026-12-14.md`
+(phase 1) et `design_option_A_tampons_bornes_2026-12-14.md` (phase 2, même répertoire).
+
+**Cause racine** (mesurée, pas hypothèse) : double résidence pendant tout le put — l'arbre
+IMAS complet en RAM (12,0 Go à 80000×2000) **et** les 8 tampons payload `data_buffer_*`
+de PanzerDB, vidés seulement en `endAction` (flush unique en fin de put). Pic = arbre +
+tampons + transitoire de réallocation (~3×). La compression n'y change rien (~25 MiB).
+`putSlice()` depuis l'arbre complet n'est pas une voie de secours : il itère toute
+l'étendue, replie sur `put()` sur fichier vierge et corrompt la base de temps sur fichier
+existant en conservant le pic `put()` (`note_putslice_depuis_arbre_complet_2026-12-14.md`).
+
+**Correctif** (`src/hdf5/panzerdb.h` +25 ; `src/hdf5/panzerdb.cpp` +217/−150) — flush
+partiel payload-only par seuil global : quand la somme des 8 tampons payload ≥ seuil
+(défaut 256 MiB, env `PANZER_BUFFER_FLUSH_MIB`, 0 = désactivé), `flushPayloadBuffers()`
+fait `H5Dset_extent`+`H5Dwrite` de chaque tampon non vide à son étendue courante et avance
+`disk_size_*`. Index, marqueur de commit, chemins, spans et barrières SWMR ne sont pas
+touchés ; le commit reste unique en fin d'action. Trois sites de déclencheur
+(`writeDataImpl`, `writeDataSlicesImpl`, chemin str) + insertion fractionnée si un seul
+appel dépasse le seuil. Les offsets restent corrects par induction (design §4.1) ; contenu
+des chunks identique (mêmes octets, même ordre) → même compression.
+
+**Mesures** (viz06, libal `5.7.1.3` rebuildée depuis le sibling patché, arbre de validation
+`build-bf395f5` reconfiguré à neuf ; journaux
+`analyse_memoire_put_one_shot_V2_2026-12-14/results_*optA*` + `results_*OLDLIB*` +
+`results_NOVBIN*`) :
+
+| Mesure | Sans borne | Option A (256 MiB) |
+|---|---|---|
+| `put()` one-shot 80000×2000 | SIGKILL à 26,4 GiB, fichier 0 Ko | **EXIT=0**, pic **12 721 MiB** (12,42 GiB), put 175,1 s, digest `cc85a5734e6669ed` = digest de l'arbre putSlice de la campagne |
+| `put()` one-shot 8000×2000 | pic 3 322 528 kB ; put 18,52 s | pic **1 777 576 kB** (−46 %) ; put 17,68 s ; digest `a0499697f3d1d26d` identique |
+| Contrôle `PANZER_BUFFER_FLUSH_MIB=0` (8000×2000) | (comportement d'avant) | pic 3 321 776 kB (+0,03 % vs baseline) ; digest identique |
+| `putSlice()` 20000×2000 (A/B, même driver) | libal pré-patch : médiane 1,59 ms | libal patchée : médiane **1,58 ms** ; binaire + libs de novembre : 1,59 ms |
+| ctest série (133 tests, arbre `build-bf395f5`) | — | **132/133** — seul échec : `example-cpp-test_core_profiles_get` (fichier de tir hors scope, préexistant) |
+
+La phase put n'ajoute que ~436 MiB à l'arbre (12 210,7 → 12 646,5 MiB) : la borne agit
+comme prévu (~13 GiB vs 27,7–31,7 Go extrapolés). `putSlice()` est préservé : ~160 Ko/op
+≪ seuil, déclencheur jamais tiré — confirmé par A/B (Δ = 0,01 ms, bruit). L'écart 1,58 vs
+1,15 ms de la baseline 2026-11-15 vient de la géométrie (20000 vs 80000 tranches) et de
+l'environnement : le binaire de novembre reproduit 1,59 ms aujourd'hui. Les exécutions
+ctest en parallèle (`-j 4`) ajoutent des échecs non déterministes (3 puis 7) par course
+sur les répertoires de test DB relatifs partagés entre exemples — tous passent en série
+ou isolément ; sans rapport avec le correctif (échecs au `open`, avant tout chemin payload).
+
+**Pièges de build** (reconfigure frais 2026-12-14) : (1) état générateur corrompu dans
+`build-bf395f5` (flags de `al` sans les includes HDF5 malgré des propriétés cibles
+correctes — histoire de reconfigures partiels) : réparé par suppression de
+`CMakeCache.txt` + `CMakeFiles/` + `_deps/al-core-build/CMakeFiles/` puis `cmake ..`.
+(2) `h5pcc -show` ne remonte ni les includes HDF5 ni ceux d'MPI — `mpi.h`/`hdf5.h`
+venaient du `CPATH` du module d'origine ; builder avec
+`CPATH=$IMPI/include:$HDF5/include:$SZIP/include:$ZLIB/include`. (3) `-j 48` fait
+OOM-kill les `cc1plus` sous le cgroup de 32 GiB (TU `ALClasses.h` ~5 Go chacun) — builder
+avec `-j 3`. (4) La version locale passe à `5.7.1.3` (describe `5.7.1-3-ga0b87c1-dirty`) :
+`build_optA.sh` mis à jour en conséquence.
+
+**Hors périmètre** (optionnels, non exécutés) : balayage seuil 128/512 MiB ; spot-check
+crash-safety (kill -9 en plein put). Pas de test unitaire IMAS-Core dédié (esquisse design
+§8) — la couverture est apportée par les drivers de campagne (digest A/B seuil activé /
+désactivé / campagne + ctest).

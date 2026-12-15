@@ -286,6 +286,14 @@ void PanzerDB::init(OpenMode mode) {
         swmr_flush_every = n < 1 ? 1 : n;
     }
 
+    // Bounded payload buffers (see flushPayloadBuffers): PANZER_BUFFER_FLUSH_MIB=N
+    // caps the pending data_raw_* payload at ~N MiB via partial flushes during big
+    // one-shot puts; 0 disables (unbounded, the historical behaviour). Default 256.
+    if (const char* env = std::getenv("PANZER_BUFFER_FLUSH_MIB")) {
+        size_t n = std::strtoul(env, nullptr, 10);
+        buffer_flush_threshold_bytes = n * (size_t(1) << 20);
+    }
+
     // --- DEBUT DU PATCH: AUTO-DETECTION DU GROUPE RACINE ---
     if (mode == OpenMode::READ || mode == OpenMode::APPEND) {
         bool is_at_root = H5Lexists(file_id, "index", H5P_DEFAULT) > 0;
@@ -1167,6 +1175,83 @@ void PanzerDB::restoreTimeContext() {
 
 PanzerDB::~PanzerDB() { close(); }
 
+namespace {
+
+// Append `buf` to the raw dataset `dset` at its current extent and advance the
+// block's cursor. Single source of truth for the append pattern shared by
+// flush() and flushPayloadBuffers(): the cursor update is part of the contract
+// (see the scalar-block comment in flush() — a copy that gets one of the cursors
+// wrong is exactly the bug this shape invites). Returns false (and writes
+// nothing) when there is nothing to append or the dataset handle is invalid;
+// callers must then keep the buffer so no payload is silently dropped.
+template <typename BufT>
+bool appendBufferToDisk(hid_t dset, BufT& buf, hsize_t& disk_size, hid_t mem_type) {
+    if (buf.empty() || dset < 0) return false;
+    hsize_t n_new_data = buf.size();
+    hid_t filespace = H5Dget_space(dset);
+    hsize_t current_data_dims[1];
+    H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
+    H5Sclose(filespace);
+
+    hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
+    H5Dset_extent(dset, new_data_dims);
+
+    filespace = H5Dget_space(dset);
+    hsize_t data_offset[1] = {current_data_dims[0]};
+    H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
+    hid_t memspace = H5Screate_simple(1, &n_new_data, NULL);
+    H5Dwrite(dset, mem_type, memspace, filespace, H5P_DEFAULT, buf.data());
+    disk_size = new_data_dims[0];
+    H5Sclose(memspace);
+    H5Sclose(filespace);
+    return true;
+}
+
+// Same append shape for the fixed-width string block: validate, then memcpy into
+// a flat NUL-padded buffer (one STRING_MAX_LEN-byte slot per element). This
+// mirrors the `paths` column and avoids the vlen heap (which is not SWMR-safe
+// and is excluded from HDF5's official SWMR feature).
+bool appendStrBufferToDisk(hid_t dset, std::vector<std::string>& buf, hsize_t& disk_size) {
+    if (buf.empty() || dset < 0) return false;
+    hsize_t n_new_data = buf.size();
+
+    std::vector<char> flat(n_new_data * STRING_MAX_LEN, 0);
+    for (hsize_t i = 0; i < n_new_data; ++i) {
+        const std::string& s = buf[i];
+        // Strings are already validated to <= STRING_MAX_LEN-1 at write time;
+        // the min() is a defensive bound so a copy can never overflow the slot.
+        size_t n = std::min(s.size(), (size_t)STRING_MAX_LEN);
+        if (n)
+            memcpy(flat.data() + (size_t)i * STRING_MAX_LEN, s.data(), n);
+    }
+
+    hid_t filespace = H5Dget_space(dset);
+    hsize_t current_data_dims[1];
+    H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
+    H5Sclose(filespace);
+
+    hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
+    H5Dset_extent(dset, new_data_dims);
+
+    filespace = H5Dget_space(dset);
+    hsize_t data_offset[1] = {current_data_dims[0]};
+    H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
+    hid_t memspace = H5Screate_simple(1, &n_new_data, NULL);
+
+    hid_t str_type_fixed = H5Tcopy(H5T_C_S1);
+    H5Tset_size(str_type_fixed, STRING_MAX_LEN);
+    H5Tset_strpad(str_type_fixed, H5T_STR_NULLPAD);
+    H5Tset_cset(str_type_fixed, H5T_CSET_UTF8);
+    H5Dwrite(dset, str_type_fixed, memspace, filespace, H5P_DEFAULT, flat.data());
+    H5Tclose(str_type_fixed);
+    disk_size = new_data_dims[0];
+    H5Sclose(memspace);
+    H5Sclose(filespace);
+    return true;
+}
+
+} // namespace
+
 void PanzerDB::flush() {
     if (index_buffer.empty()) return;
 
@@ -1203,163 +1288,37 @@ void PanzerDB::flush() {
     // (see getLeaves).  /paths still carries the full path text.
 
     // --- Flush Data Buffers (one for each type) ---
-    if (!data_buffer_f64.empty()) {
-        hsize_t n_new_data = data_buffer_f64.size();
-        filespace = H5Dget_space(data_dset_f64);
-        hsize_t current_data_dims[1];
-        H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-        H5Sclose(filespace);
-
-        hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-        H5Dset_extent(data_dset_f64, new_data_dims);
-        
-        filespace = H5Dget_space(data_dset_f64);
-        hsize_t data_offset[1] = {current_data_dims[0]};
-        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-        memspace = H5Screate_simple(1, &n_new_data, NULL);
-        H5Dwrite(data_dset_f64, H5T_NATIVE_DOUBLE, memspace, filespace, H5P_DEFAULT, data_buffer_f64.data());
-        disk_size_f64 = new_data_dims[0];
-        H5Sclose(memspace);
-        H5Sclose(filespace);
-    }
+    // The append pattern lives in appendBufferToDisk / appendStrBufferToDisk above
+    // (shared with flushPayloadBuffers — one source of truth for the cursors);
+    // the clear() at the end of this function empties the buffers.
+    appendBufferToDisk(data_dset_f64, data_buffer_f64, disk_size_f64, H5T_NATIVE_DOUBLE);
     // Time-base block (v4). Same append shape as the payload blocks, with its own
     // cursor: that is what keeps a base written one slice at a time contiguous,
     // instead of one value per payload block in data_raw_f64. Still a payload, so
     // it is committed before /index like everything else the rows point at.
-    if (!data_buffer_time.empty()) {
-        hsize_t n_new_data = data_buffer_time.size();
-        filespace = H5Dget_space(data_dset_time);
-        hsize_t current_data_dims[1];
-        H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-        H5Sclose(filespace);
+    appendBufferToDisk(data_dset_time, data_buffer_time, disk_size_time, H5T_NATIVE_DOUBLE);
+    appendBufferToDisk(data_dset_i32, data_buffer_i32, disk_size_i32, H5T_NATIVE_INT);
 
-        hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-        H5Dset_extent(data_dset_time, new_data_dims);
+    // String block: SWMR-safe fixed-width write (see appendStrBufferToDisk).
+    appendStrBufferToDisk(data_dset_str, data_buffer_str, disk_size_str);
 
-        filespace = H5Dget_space(data_dset_time);
-        hsize_t data_offset[1] = {current_data_dims[0]};
-        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-        memspace = H5Screate_simple(1, &n_new_data, NULL);
-        H5Dwrite(data_dset_time, H5T_NATIVE_DOUBLE, memspace, filespace, H5P_DEFAULT, data_buffer_time.data());
-        disk_size_time = new_data_dims[0];
-        H5Sclose(memspace);
-        H5Sclose(filespace);
-    }
-    if (!data_buffer_i32.empty()) {
-        hsize_t n_new_data = data_buffer_i32.size();
-        filespace = H5Dget_space(data_dset_i32);
-        hsize_t current_data_dims[1];
-        H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-        H5Sclose(filespace);
-
-        hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-        H5Dset_extent(data_dset_i32, new_data_dims);
-        
-        filespace = H5Dget_space(data_dset_i32);
-        hsize_t data_offset[1] = {current_data_dims[0]};
-        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-        memspace = H5Screate_simple(1, &n_new_data, NULL);
-        H5Dwrite(data_dset_i32, H5T_NATIVE_INT, memspace, filespace, H5P_DEFAULT, data_buffer_i32.data());
-        disk_size_i32 = new_data_dims[0];
-        H5Sclose(memspace);
-        H5Sclose(filespace);
-    }
-
-    if (!data_buffer_str.empty()) {
-        hsize_t n_new_data = data_buffer_str.size();
-
-        // SWMR-safe fixed-width write: validate, then memcpy into a flat NUL-padded
-        // buffer (one STRING_MAX_LEN-byte slot per element). This mirrors the `paths`
-        // column and avoids the vlen heap (which is not SWMR-safe and is excluded from
-        // HDF5's official SWMR feature).
-        std::vector<char> flat(n_new_data * STRING_MAX_LEN, 0);
-        for (hsize_t i = 0; i < n_new_data; ++i) {
-            const std::string& s = data_buffer_str[i];
-            // Strings are already validated to <= STRING_MAX_LEN-1 at write time;
-            // the min() is a defensive bound so a copy can never overflow the slot.
-            size_t n = std::min(s.size(), (size_t)STRING_MAX_LEN);
-            if (n)
-                memcpy(flat.data() + (size_t)i * STRING_MAX_LEN, s.data(), n);
-        }
-
-        filespace = H5Dget_space(data_dset_str);
-        hsize_t current_data_dims[1];
-        H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-        H5Sclose(filespace);
-
-        hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-        H5Dset_extent(data_dset_str, new_data_dims);
-
-        filespace = H5Dget_space(data_dset_str);
-        hsize_t data_offset[1] = {current_data_dims[0]};
-        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-        memspace = H5Screate_simple(1, &n_new_data, NULL);
-
-        hid_t str_type_fixed = H5Tcopy(H5T_C_S1);
-        H5Tset_size(str_type_fixed, STRING_MAX_LEN);
-        H5Tset_strpad(str_type_fixed, H5T_STR_NULLPAD);
-        H5Tset_cset(str_type_fixed, H5T_CSET_UTF8);
-        H5Dwrite(data_dset_str, str_type_fixed, memspace, filespace, H5P_DEFAULT, flat.data());
-        H5Tclose(str_type_fixed);
-        disk_size_str = new_data_dims[0];
-        H5Sclose(memspace);
-        H5Sclose(filespace);
-    }
-
-    if (!data_buffer_c128.empty()) {
-        hsize_t n_new_data = data_buffer_c128.size();
-        filespace = H5Dget_space(data_dset_c128);
-        hsize_t current_data_dims[1];
-        H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-        H5Sclose(filespace);
-
-        hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-        H5Dset_extent(data_dset_c128, new_data_dims);
-
-        filespace = H5Dget_space(data_dset_c128);
-        hsize_t data_offset[1] = {current_data_dims[0]};
-        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-        memspace = H5Screate_simple(1, &n_new_data, NULL);
-
+    {
         hsize_t complex_dims[1] = {2};
         hid_t complex_tid = H5Tarray_create2(H5T_IEEE_F64LE, 1, complex_dims);
-        H5Dwrite(data_dset_c128, complex_tid, memspace, filespace, H5P_DEFAULT, data_buffer_c128.data());
-        disk_size_c128 = new_data_dims[0];
+        appendBufferToDisk(data_dset_c128, data_buffer_c128, disk_size_c128, complex_tid);
         H5Tclose(complex_tid);
-        H5Sclose(memspace);
-        H5Sclose(filespace);
     }
 
     // Per-step-scalar blocks (v5): three blocks, one per numeric type, appended with
-    // their own cursors like everything else the rows point at. Written as a loop-shaped
-    // helper rather than three copies because they differ only in type, and getting one
-    // of the three cursors wrong in a copy is exactly the bug that shape invites.
+    // their own cursors like everything else the rows point at. Appended through the
+    // same file-level helper as every other block: getting one of the three cursors
+    // wrong in a copy is exactly the bug that shape invites.
     {
-        auto append_scalar_block = [&](hid_t dset, auto& buf, hsize_t& disk_size, hid_t mem_type) {
-            if (buf.empty() || dset < 0) return;
-            hsize_t n_new_data = buf.size();
-            filespace = H5Dget_space(dset);
-            hsize_t current_data_dims[1];
-            H5Sget_simple_extent_dims(filespace, current_data_dims, NULL);
-            H5Sclose(filespace);
-
-            hsize_t new_data_dims[1] = {current_data_dims[0] + n_new_data};
-            H5Dset_extent(dset, new_data_dims);
-
-            filespace = H5Dget_space(dset);
-            hsize_t data_offset[1] = {current_data_dims[0]};
-            H5Sselect_hyperslab(filespace, H5S_SELECT_SET, data_offset, NULL, &n_new_data, NULL);
-            memspace = H5Screate_simple(1, &n_new_data, NULL);
-            H5Dwrite(dset, mem_type, memspace, filespace, H5P_DEFAULT, buf.data());
-            disk_size = new_data_dims[0];
-            H5Sclose(memspace);
-            H5Sclose(filespace);
-        };
-        append_scalar_block(data_dset_scalar_f64, data_buffer_scalar_f64, disk_size_scalar_f64, H5T_NATIVE_DOUBLE);
-        append_scalar_block(data_dset_scalar_i32, data_buffer_scalar_i32, disk_size_scalar_i32, H5T_NATIVE_INT);
+        appendBufferToDisk(data_dset_scalar_f64, data_buffer_scalar_f64, disk_size_scalar_f64, H5T_NATIVE_DOUBLE);
+        appendBufferToDisk(data_dset_scalar_i32, data_buffer_scalar_i32, disk_size_scalar_i32, H5T_NATIVE_INT);
         hsize_t scalar_complex_dims[1] = {2};
         hid_t scalar_complex_tid = H5Tarray_create2(H5T_IEEE_F64LE, 1, scalar_complex_dims);
-        append_scalar_block(data_dset_scalar_c128, data_buffer_scalar_c128, disk_size_scalar_c128, scalar_complex_tid);
+        appendBufferToDisk(data_dset_scalar_c128, data_buffer_scalar_c128, disk_size_scalar_c128, scalar_complex_tid);
         H5Tclose(scalar_complex_tid);
     }
 
@@ -1424,6 +1383,54 @@ void PanzerDB::flush() {
         }
     }
 
+}
+
+// Bounded-payload partial flush: write every non-empty data_raw_* payload buffer
+// to its dataset and clear it. Payload ONLY — index_buffer (the commit marker),
+// paths_buffer, path_text_buffer, list spans, leaves_cache_valid and the SWMR
+// barrier are left to flush(): a partial flush is not a commit, so no H5Fflush
+// and no cache invalidation here. Called from the write paths when the total
+// pending payload reaches buffer_flush_threshold_bytes (PANZER_BUFFER_FLUSH_MIB);
+// it bounds the writer's memory during a big one-shot put() to ~threshold instead
+// of the whole payload. Offsets stay correct by induction (see flushPayloadBuffers
+// in panzerdb.h). clear() keeps the capacity on purpose: the buffers are reused
+// until the next partial flush, and shrinking would cost hundreds of MiB of
+// malloc/free per flush.
+void PanzerDB::flushPayloadBuffers() {
+    if (payload_buffer_bytes() == 0) return;
+
+    {
+        hsize_t complex_dims[1] = {2};
+        hid_t complex_tid = H5Tarray_create2(H5T_IEEE_F64LE, 1, complex_dims);
+        if (appendBufferToDisk(data_dset_f64, data_buffer_f64, disk_size_f64, H5T_NATIVE_DOUBLE))
+            data_buffer_f64.clear();
+        if (appendBufferToDisk(data_dset_time, data_buffer_time, disk_size_time, H5T_NATIVE_DOUBLE))
+            data_buffer_time.clear();
+        if (appendBufferToDisk(data_dset_i32, data_buffer_i32, disk_size_i32, H5T_NATIVE_INT))
+            data_buffer_i32.clear();
+        if (appendBufferToDisk(data_dset_c128, data_buffer_c128, disk_size_c128, complex_tid))
+            data_buffer_c128.clear();
+        if (appendBufferToDisk(data_dset_scalar_f64, data_buffer_scalar_f64, disk_size_scalar_f64, H5T_NATIVE_DOUBLE))
+            data_buffer_scalar_f64.clear();
+        if (appendBufferToDisk(data_dset_scalar_i32, data_buffer_scalar_i32, disk_size_scalar_i32, H5T_NATIVE_INT))
+            data_buffer_scalar_i32.clear();
+        if (appendBufferToDisk(data_dset_scalar_c128, data_buffer_scalar_c128, disk_size_scalar_c128, complex_tid))
+            data_buffer_scalar_c128.clear();
+        H5Tclose(complex_tid);
+    }
+    if (appendStrBufferToDisk(data_dset_str, data_buffer_str, disk_size_str))
+        data_buffer_str.clear();
+}
+
+size_t PanzerDB::payload_buffer_bytes() const {
+    return data_buffer_f64.size() * sizeof(double)
+         + data_buffer_i32.size() * sizeof(int32_t)
+         + data_buffer_c128.size() * sizeof(std::complex<double>)
+         + data_buffer_time.size() * sizeof(double)
+         + data_buffer_scalar_f64.size() * sizeof(double)
+         + data_buffer_scalar_i32.size() * sizeof(int32_t)
+         + data_buffer_scalar_c128.size() * sizeof(std::complex<double>)
+         + data_buffer_str.size() * (size_t)STRING_MAX_LEN;
 }
 
 // ── Span-table helpers ─────────────────────────────────────────────────────────
@@ -2987,13 +2994,32 @@ void PanzerDB::writeDataImpl(const std::string& name,
     
     uint64_t offset = current_disk_size + buffer.size();
 
-    if (buffer.capacity() < buffer.size() + count) {
-        size_t new_capacity = std::max(buffer.size() + count, 
-                                       buffer.capacity() * BUFFER_GROWTH_FACTOR);
-        buffer.reserve(new_capacity);
+    // Bounded payload buffers (same scheme as writeDataSlicesImpl): one call bigger
+    // than the threshold is split into threshold-sized chunks, each flushed to disk
+    // right away. Every chunk appends at the dataset's current extent, so
+    // [offset, offset + count) stays physically contiguous and the index row
+    // recorded below keeps its offset valid.
+    const size_t ins_bytes = count * sizeof(T);
+    if (buffer_flush_threshold_bytes > 0 && ins_bytes >= buffer_flush_threshold_bytes) {
+        flushPayloadBuffers();
+        const size_t chunk = std::max<size_t>(1, buffer_flush_threshold_bytes / sizeof(T));
+        for (size_t done = 0; done < count; done += chunk) {
+            const size_t k = std::min(chunk, count - done);
+            buffer.insert(buffer.end(), data + done, data + done + k);
+            flushPayloadBuffers();
+        }
+    } else {
+        if (buffer.capacity() < buffer.size() + count) {
+            size_t new_capacity = std::max(buffer.size() + count,
+                                           buffer.capacity() * BUFFER_GROWTH_FACTOR);
+            buffer.reserve(new_capacity);
+        }
+        buffer.insert(buffer.end(), data, data + count);
+        if (buffer_flush_threshold_bytes > 0 &&
+            payload_buffer_bytes() >= buffer_flush_threshold_bytes) {
+            flushPayloadBuffers();
+        }
     }
-
-    buffer.insert(buffer.end(), data, data + count);
 
     uint64_t flags = (static_cast<uint64_t>(dtype) << 4);
     const uint64_t parent_row = array_stack.empty() ? PANZER_NO_PARENT_ROW
@@ -3302,7 +3328,29 @@ void PanzerDB::writeDataSlicesImpl(const std::string& name,
         }
     }
     const uint64_t start_offset = payload_disk_size + payload->size();
-    payload->insert(payload->end(), data, data + n_values);
+    // Bounded payload buffers: one call bigger than the threshold is split into
+    // threshold-sized chunks, each flushed to disk right away. Every chunk appends
+    // at the dataset's current extent, so [start_offset, start_offset + n_values)
+    // stays physically contiguous and the index row recorded below keeps its
+    // offset valid (the index itself is only written by the final flush()).
+    // Small calls — the putSlice case, ~16 KiB per field per slice — take the
+    // plain path: one insert plus one O(1) threshold check.
+    const size_t ins_bytes = n_values * sizeof(T);
+    if (buffer_flush_threshold_bytes > 0 && ins_bytes >= buffer_flush_threshold_bytes) {
+        flushPayloadBuffers();
+        const size_t chunk = std::max<size_t>(1, buffer_flush_threshold_bytes / sizeof(T));
+        for (size_t done = 0; done < n_values; done += chunk) {
+            const size_t k = std::min(chunk, n_values - done);
+            payload->insert(payload->end(), data + done, data + done + k);
+            flushPayloadBuffers();
+        }
+    } else {
+        payload->insert(payload->end(), data, data + n_values);
+        if (buffer_flush_threshold_bytes > 0 &&
+            payload_buffer_bytes() >= buffer_flush_threshold_bytes) {
+            flushPayloadBuffers();
+        }
+    }
 
     uint64_t flags = (static_cast<uint64_t>(dtype) << 4);
     const uint64_t parent_row = array_stack.empty() ? PANZER_NO_PARENT_ROW
@@ -3565,8 +3613,17 @@ void PanzerDB::writeDataSlices(const std::string& name,
                 }
             }
         }
+        // Bounded payload buffers: checked after every slice (one slice can append
+        // many slots: chunked strings, list elements). Run offsets are captured as
+        // disk_size_str + buffer index at append time, and a partial flush advances
+        // disk_size_str by exactly what it wrote, so a run spanning a flush stays
+        // contiguous and its recorded offset stays valid.
+        if (buffer_flush_threshold_bytes > 0 &&
+            payload_buffer_bytes() >= buffer_flush_threshold_bytes) {
+            flushPayloadBuffers();
+        }
     }
-    
+
     last_level_had_write = true;
     
     if (!dynamic_aos_path.empty()) {
