@@ -378,6 +378,14 @@ private:
     // plus a full payload copy exceeded the 32 GiB cgroup at 80000x2000).
     // 0 = unbounded (historical behaviour). Seeded from PANZER_BUFFER_FLUSH_MIB.
     size_t buffer_flush_threshold_bytes = 256u << 20;
+
+    // Write-intent marker (to_improve point 36): /write_intent, a one-element
+    // dataset created at file creation (or at an APPEND finding zero committed
+    // rows) and flushed before any payload can land; the first committing
+    // flush() — or a clean empty close() — lifts it. True while THIS engine
+    // holds the duty to lift it, so flush()/close() pay one bool check instead
+    // of a link lookup on the per-slice hot path.
+    bool write_intent_present = false;
     /// The file THIS engine opened (filename constructor), kept open for its whole
     /// lifetime even when init() descends into the group holding /index: closing it
     /// is this engine's job, and leaving it registered makes HDF5 segfault at
@@ -450,6 +458,10 @@ private:
      *       flush advances disk_size_* by exactly what it wrote (append-only).
      */
     void flushPayloadBuffers();
+
+    /// Create (or adopt) the /write_intent marker and make it durable — the
+    /// interrupted-write protocol is documented at the implementation.
+    void writeIntentMarker();
 
     /// Total pending bytes across the eight payload buffers (O(1)); the partial-flush trigger quantity.
     size_t payload_buffer_bytes() const;

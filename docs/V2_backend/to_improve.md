@@ -2330,3 +2330,70 @@ avec `-j 3`. (4) La version locale passe à `5.7.1.3` (describe `5.7.1-3-ga0b87c
 crash-safety (kill -9 en plein put). Pas de test unitaire IMAS-Core dédié (esquisse design
 §8) — la couverture est apportée par les drivers de campagne (digest A/B seuil activé /
 désactivé / campagne + ctest).
+
+## 36. `kill -9` en plein `put()` : le fichier tué se lisait comme un pulse vide valide — marqueur d'intention d'écriture `/write_intent` (2026-12-15)
+
+**Symptôme** : le spot-check crash-safety laissé hors périmètre au point 35. Un `put()`
+one-shot tué par SIGKILL en pleine écriture laisse un fichier dont `/index` porte 0 ligne
+commitée et dont les datasets payload sont vides. La lecture qui suit **n'échoue pas** :
+l'AL sert un « pulse silencieusement vide » — 0 ligne, aucune erreur — indiscernable d'un
+fichier légitimement vide. La corruption ne se découvre que bien plus tard. Le fichier tué
+conserve de surcroît des centaines de Mo de données orphelines (voir « Troncature »).
+
+**Correctif** (`src/hdf5/panzerdb.h` +12 ; `src/hdf5/panzerdb.cpp` +105) — marqueur
+d'intention d'écriture :
+
+- `/write_intent` est un dataset à chaîne fixe d'un élément (128 o :
+  `v1 started=<epoch-us> pid=<pid>`), créé par `writeIntentMarker()` à l'init **WRITE**
+  (création du fichier) et à l'init **APPEND** quand le fichier porte 0 ligne commitée —
+  puis `H5Fflush(GLOBAL)` immédiat : durable **avant** que qu'un octet de payload ne puisse
+  atterrir. Un APPEND qui trouve le marqueur déjà là l'adopte (même devoir, pas de réécriture).
+- Levée : le premier `flush()` commitant fait `H5Gunlink` **avant** la barrière SWMR (l'unlink
+  et le commit d'index atteignent le disque dans la même poussée) ; `close()` le lève aussi
+  sur fermeture propre vide — un pulse « propre mais vide » garde son comportement
+  lisible-vide historique, seul un crash laisse le marqueur.
+- Init **READ** : marqueur présent + `/index` à 0 ligne → **refus nommé**
+  (`ALBackendException` : « PanzerDB: /write_intent marker present and /index carries
+  0 committed rows -- … refusing to serve an empty pulse »). Un marqueur résiduel avec
+  lignes > 0 (crash entre le commit et la persistance de l'unlink, ou barrière groupée pas
+  encore passée) est inoffensif : l'état commité est cohérent → servi. Les fichiers écrits
+  par des bibliothèques plus anciennes portent pas de marqueur : rien à vérifier, et les
+  anciens lecteurs ignorent un dataset inconnu.
+- Coût : un test de bool (`write_intent_present`) par flush/close — pas de recherche de lien
+  sur le chemin chaud par slice ; le test de marqueur APPEND ne court que sur rows == 0
+  (une fois par fichier, jamais dans une campagne putSlice).
+
+**Mesures** (2026-12-15, 8000×2000, libal `5.7.1.3` rebuildée depuis le sibling patché
+(`build-bf395f5`) ; `IMAS-Cpp/put_patch/run_crash_test.sh` + `crash_test/`) :
+
+| Jambe | Résultat |
+|---|---|
+| Crash — `kill -9` quelques secondes dans `put()` | Fichier tué 365 Mo ; `/write_intent` {1} persiste sur disque, `/index` {0/Inf, 7}, datasets payload {0/Inf} ; READ → exit≠0 + `ALBackendException` nommé (refus reproduit 3× : tree_crash3/4/5) |
+| Contrôle — `put()` propre | Marqueur levé ; digest TOTAL `a0499697f3d1d26d` = baseline campagne ; fichier 876 Mo intact |
+| Recovery — écriture après crash (write-slice sur copie de l'arbre tué) | EXIT=0 ; 1206 lignes commitées ; marqueur levé ; digest lisible |
+| Régression `putSlice()` 20000×2000 | Médiane **1,57 ms** (baseline 1,58/1,59) — Δ=0 : marqueur inerte (rows > 0 → test APPEND jamais couru) |
+| ctest série (133 tests) | **132/133** — seul échec : `example-cpp-test_core_profiles_get` (fichier de tir hors scope, préexistant) |
+
+**Troncature du fichier tué — identifiée, inoffensive** (observée 2026-12-15, reproduite
+3×) : après le crash **et** une lecture digest refusée, le fichier tué est passé de
+244–365 Mo à **7584 octets**. strace + gdb (backtrace au breakpoint `ftruncate`) prouvent
+que la troncature est faite par **HDF5 lui-même** : `H5Fclose` → `H5F__flush` →
+`H5FD_truncate(fd, 7584)`. Ce n'est ni un chemin de « réparation » de l'AL, ni P1 : l'AL
+ouvre le fichier IDS en RDWR **même pour lire** (`openIDSFile`, `H5F_ACC_RDWR`), et la
+fermeture d'un tel fichier fait tronquer par HDF5 le fichier à la fin de ses métadonnées.
+Mécanisme : le `kill -9` perd toutes les métadonnées non commitées (B-trees et object
+headers mis à jour dans le cache de métadonnées) — les métadonnées sur disque décrivent
+toujours l'arbre vide de l'init WRITE (~7584 o), tandis que les chunks payload écrits avant
+le crash (vidages partiels de l'option A) sont orphelins : alloués mais plus référencés
+(échantillonnage au-delà de 7584 o : données haute entropie = chunks compressés).
+Innocuité : le fichier était déjà logiquement détruit par le crash (0 ligne commitée) ; la
+troncature ne fait que récupérer l'espace disque et rendre le fichier physiquement cohérent
+avec ses métadonnées. Le refus nommé se déclenche **avant** la troncature (à la lecture) et
+le survit (le marqueur persiste dans le fichier tronqué). Ce comportement précède P1 : tout
+open RDWR + close d'un fichier tué l'aurait déclenché. Les fichiers sains ne sont pas touchés :
+pas de `ftruncate` quand la taille du fichier == fin des métadonnées (le contrôle 876 Mo est
+intact après lecture digest, revérifié 2026-12-15).
+
+**Hors périmètre** : test unitaire IMAS-Core dédié au marqueur (la couverture est apportée
+par les drivers de campagne : jambes crash/contrôle/recovery + ctest). Une lecture refusée
+laisse le fichier tué tronqué — comportement HDF5, pas un action à mener.

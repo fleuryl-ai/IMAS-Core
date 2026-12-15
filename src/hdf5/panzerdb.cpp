@@ -15,6 +15,9 @@
 #include <string>
 #include <type_traits>
 #include <map>
+#include <chrono>
+#include <cstdio>
+#include <unistd.h>
 
 /*
  * ###############################################################################
@@ -520,6 +523,11 @@ void PanzerDB::init(OpenMode mode) {
         disk_size_scalar_i32 = 0;
         disk_size_scalar_c128 = 0;
         
+        // Write-intent marker (to_improve point 36): made durable BEFORE any
+        // payload byte can land, so a kill -9 mid-write leaves evidence on disk
+        // that READ init can name. Lifted by the first committing flush().
+        writeIntentMarker();
+
     } else if (mode == OpenMode::APPEND) {
         // Open existing datasets
         if (H5Lexists(file_id, "index", H5P_DEFAULT) > 0) index_dset = H5Dopen2(file_id, "index", dapl);
@@ -532,6 +540,13 @@ void PanzerDB::init(OpenMode mode) {
             H5Sget_simple_extent_dims(ispace, idims, nullptr);
             H5Sclose(ispace);
             next_row_id = idims[0];
+            // Zero committed rows: the file exists but nothing was ever committed
+            // (e.g. created by a write that died before its first flush). Make
+            // sure the intent marker is on disk so a later READ can name the
+            // interrupted write instead of serving a silently empty pulse.
+            // Bounded by design: after the first commit rows > 0 and this never
+            // runs again — no per-slice cost for putSlice campaigns.
+            if (next_row_id == 0) writeIntentMarker();
             // Appended rows must reuse the file's layout (legacy 14-col files
             // keep it; v2 files continue with 12; v3 files with the packed 7).
             if (idims[1] > 0) index_cols = idims[1];
@@ -632,6 +647,34 @@ void PanzerDB::init(OpenMode mode) {
                 H5Sget_simple_extent_dims(ispace, idims, nullptr);
                 H5Sclose(ispace);
                 if (idims[1] == PANZER_INDEX_COLUMNS_V3) index_version = PANZER_INDEX_VERSION_V3;
+            }
+        }
+        // Interrupted-write detection (to_improve point 36): a /write_intent
+        // marker with zero committed rows means the last write to this file died
+        // before its commit — refuse by name instead of serving a silently empty
+        // pulse. A stale marker with rows > 0 (crash between commit and unlink
+        // persistence, or a batched barrier not yet run) is harmless: the
+        // committed state is coherent, serve it. Files written by older libraries
+        // carry no marker: nothing to check, and old readers ignore an unknown
+        // dataset.
+        if (H5Lexists(file_id, "write_intent", H5P_DEFAULT) > 0) {
+            hsize_t committed_rows = 0;
+            if (index_dset >= 0) {
+                hid_t ispace = H5Dget_space(index_dset);
+                hsize_t idims[2] = {0, 0};
+                H5Sget_simple_extent_dims(ispace, idims, nullptr);
+                committed_rows = idims[0];
+                H5Sclose(ispace);
+            }
+            if (committed_rows == 0) {
+                // Nothing beyond /index is open at this point: release the handles
+                // before the refusal, as the index_version refusals above do (no
+                // destructor runs for an engine whose init() throws).
+                abandonOpenHandles();
+                throw ALBackendException(std::string(
+                    "PanzerDB: /write_intent marker present and /index carries 0 committed rows "
+                    "-- the last write to this file was interrupted before its commit (or never "
+                    "committed); refusing to serve an empty pulse (to_improve.md point 36)"), LOG);
             }
         }
         if (H5Lexists(file_id, "data_raw_f64", H5P_DEFAULT) > 0) data_dset_f64 = H5Dopen2(file_id, "data_raw_f64", H5P_DEFAULT);
@@ -1365,6 +1408,15 @@ void PanzerDB::flush() {
         H5Sclose(filespace);
     }
 
+    // First committing flush: lift the write-intent marker BEFORE the SWMR barrier
+    // below, so the unlink and the index commit reach disk in the same push
+    // (to_improve point 36). Guarded by a bool: free on every later flush.
+    if (write_intent_present && file_id >= 0) {
+        if (H5Lexists(file_id, "write_intent", H5P_DEFAULT) > 0)
+            H5Gunlink(file_id, "write_intent");
+        write_intent_present = false;
+    }
+
     index_buffer.clear();
     data_buffer_f64.clear();
     data_buffer_i32.clear();
@@ -1393,6 +1445,50 @@ void PanzerDB::flush() {
         }
     }
 
+}
+
+// Write-intent marker (to_improve point 36): /write_intent is a one-element
+// fixed-string dataset naming an in-flight write (start epoch-us + pid). It is
+// created when the file is created (WRITE init) or when an APPEND finds zero
+// committed rows, and H5Fflush'd right away so the marker is durable BEFORE any
+// payload can land: a kill -9 mid-write then leaves a file whose evidence is
+// the marker plus an index with zero rows, which READ init refuses by name
+// instead of serving a silently empty pulse. The first committing flush()
+// unlinks it (before the SWMR barrier, so marker removal and index commit reach
+// disk in the same push); close() lifts it on a clean empty close too. An
+// APPEND that finds the marker already there adopts it (same duty, no rewrite).
+// Files written by older libraries carry no marker: absence means nothing to
+// check, and old readers ignore an unknown dataset.
+void PanzerDB::writeIntentMarker() {
+    if (file_id < 0) return;
+    if (H5Lexists(file_id, "write_intent", H5P_DEFAULT) > 0) {
+        write_intent_present = true; // left by an earlier engine: this one lifts it
+        return;
+    }
+    char text[128];
+    const long long start_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::snprintf(text, sizeof(text), "v1 started=%lld pid=%d", start_us,
+                  static_cast<int>(getpid()));
+    hsize_t dims[1] = {1};
+    hid_t space = H5Screate_simple(1, dims, nullptr);
+    hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, sizeof(text));
+    H5Tset_strpad(type, H5T_STR_NULLPAD);
+    hid_t dset = H5Dcreate2(file_id, "write_intent", type, space,
+                            H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (dset < 0) {
+        std::cerr << "[PanzerDB] Warning: could not create the /write_intent marker" << std::endl;
+    } else {
+        H5Dwrite(dset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, text);
+        H5Dclose(dset);
+        // Durable before any payload: the marker must survive a kill -9 even if
+        // the payload never reaches disk.
+        H5Fflush(file_id, H5F_SCOPE_GLOBAL);
+        write_intent_present = true;
+    }
+    H5Sclose(space);
+    H5Tclose(type);
 }
 
 // Bounded-payload partial flush: write every non-empty data_raw_* payload buffer
@@ -1650,6 +1746,15 @@ void PanzerDB::close() {
     // last slices.
     if (swmr_flushes_since_barrier > 0) {
         swmr_flushes_since_barrier = 0;
+        H5Fflush(file_id, H5F_SCOPE_GLOBAL);
+    }
+    // A cleanly closed engine lifts a marker it holds even when it committed
+    // nothing: an empty-but-valid pulse written by a clean close keeps its
+    // historical readable-empty behaviour; only a crash leaves the marker up.
+    if (write_intent_present && file_id >= 0) {
+        if (H5Lexists(file_id, "write_intent", H5P_DEFAULT) > 0)
+            H5Gunlink(file_id, "write_intent");
+        write_intent_present = false;
         H5Fflush(file_id, H5F_SCOPE_GLOBAL);
     }
     // Park the decoded index before the handles go away: the next engine opened on
