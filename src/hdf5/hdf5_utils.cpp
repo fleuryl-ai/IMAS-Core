@@ -869,6 +869,15 @@ void HDF5Utils::readOptions(uri::Uri uri, bool *compression_enabled, bool *readB
          *compression_enabled = false;
     }
 
+    // Benchmark kill-switch (see benchmark_get_65782_no_compression): disable
+    // compression on the write path regardless of the URI option. Unset, empty,
+    // or falsy (0/false/no/n/off) leaves the existing behaviour untouched.
+    if (const char* d = getenv("HDF5_BACKEND_DISABLE_COMPRESSION")) {
+      std::string v = d;
+      if (v != "0" && v != "false" && v != "no" && v != "n" && v != "off" && !v.empty())
+        *compression_enabled = false;
+    }
+
     *readBuffering = true;
     if (read_buffering) {
       std::string value = read_buffering.value();

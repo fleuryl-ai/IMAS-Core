@@ -339,6 +339,16 @@ void PanzerDB::init(OpenMode mode) {
     configureChunking(usage_hint);
     if (s_has_default_chunk_config) chunk_config = s_default_chunk_config;
 
+    // Benchmark kill-switch (see benchmark_get_65782_no_compression): turn the
+    // compressor off for this engine (index + data datasets) regardless of the
+    // usage-hint preset or a caller-set default chunk config. Unset, empty, or
+    // falsy (0/false/no/n/off) leaves compression on.
+    if (const char* d = std::getenv("HDF5_BACKEND_DISABLE_COMPRESSION")) {
+      std::string v = d;
+      if (v != "0" && v != "false" && v != "no" && v != "n" && v != "off" && !v.empty())
+        chunk_config.enable_compression = false;
+    }
+
      // OPTIMIZATION: Create a DAPL (Dataset Access Property List) with a large cache
     // Applies to both creation (WRITE) and opening (APPEND/READ)
     hid_t dapl = H5Pcreate(H5P_DATASET_ACCESS);
