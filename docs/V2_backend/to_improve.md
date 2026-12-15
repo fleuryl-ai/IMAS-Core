@@ -2346,7 +2346,7 @@ d'intention d'écriture :
 - `/write_intent` est un dataset à chaîne fixe d'un élément (128 o :
   `v1 started=<epoch-us> pid=<pid>`), créé par `writeIntentMarker()` à l'init **WRITE**
   (création du fichier) et à l'init **APPEND** quand le fichier porte 0 ligne commitée —
-  puis `H5Fflush(GLOBAL)` immédiat : durable **avant** que qu'un octet de payload ne puisse
+  puis `H5Fflush(GLOBAL)` immédiat : durable **avant** qu'un octet de payload ne puisse
   atterrir. Un APPEND qui trouve le marqueur déjà là l'adopte (même devoir, pas de réécriture).
 - Levée : le premier `flush()` commitant fait `H5Gunlink` **avant** la barrière SWMR (l'unlink
   et le commit d'index atteignent le disque dans la même poussée) ; `close()` le lève aussi
@@ -2355,9 +2355,9 @@ d'intention d'écriture :
 - Init **READ** : marqueur présent + `/index` à 0 ligne → **refus nommé**
   (`ALBackendException` : « PanzerDB: /write_intent marker present and /index carries
   0 committed rows -- … refusing to serve an empty pulse »). Un marqueur résiduel avec
-  lignes > 0 (crash entre le commit et la persistance de l'unlink, ou barrière groupée pas
+  lignes > 0 (crash entre le commit et la persistance de l'unlink, ou barrière groupée non
   encore passée) est inoffensif : l'état commité est cohérent → servi. Les fichiers écrits
-  par des bibliothèques plus anciennes portent pas de marqueur : rien à vérifier, et les
+  par des bibliothèques plus anciennes ne portent pas de marqueur : rien à vérifier, et les
   anciens lecteurs ignorent un dataset inconnu.
 - Coût : un test de bool (`write_intent_present`) par flush/close — pas de recherche de lien
   sur le chemin chaud par slice ; le test de marqueur APPEND ne court que sur rows == 0
@@ -2380,7 +2380,7 @@ d'intention d'écriture :
 que la troncature est faite par **HDF5 lui-même** : `H5Fclose` → `H5F__flush` →
 `H5FD_truncate(fd, 7584)`. Ce n'est ni un chemin de « réparation » de l'AL, ni P1 : l'AL
 ouvre le fichier IDS en RDWR **même pour lire** (`openIDSFile`, `H5F_ACC_RDWR`), et la
-fermeture d'un tel fichier fait tronquer par HDF5 le fichier à la fin de ses métadonnées.
+fermeture d'un tel fichier amène HDF5 à tronquer le fichier à la fin de ses métadonnées.
 Mécanisme : le `kill -9` perd toutes les métadonnées non commitées (B-trees et object
 headers mis à jour dans le cache de métadonnées) — les métadonnées sur disque décrivent
 toujours l'arbre vide de l'init WRITE (~7584 o), tandis que les chunks payload écrits avant
