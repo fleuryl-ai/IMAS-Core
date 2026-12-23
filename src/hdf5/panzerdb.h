@@ -11,8 +11,21 @@
  */
 #pragma once
 #include <hdf5.h>
-#if !H5_VERSION_GE(1, 12, 0) || defined(H5_USE_110_API)
+#include <cstring>
+#if !H5_VERSION_GE(1, 14, 0)
+// H5Pset_file_locking() only became public API in HDF5 1.14. Older 1.12.x
+// releases have no equivalent entry point (locking is controlled by the
+// caller's environment there), so keep a no-op compatibility shim.
 inline herr_t H5Pset_file_locking(hid_t, hbool_t, hbool_t) { return 0; }
+#endif
+#if H5_VERSION_GE(1, 12, 0) && !H5_VERSION_GE(1, 14, 0) && !defined(H5_USE_110_API)
+// HDF5 1.12.0's H5O_IS_TOKEN_UNDEF macro expands to HDmemcmp(), which is not
+// declared in the public headers of that release. Use the standard memcmp.
+#undef H5O_IS_TOKEN_UNDEF
+#define H5O_IS_TOKEN_UNDEF(token) \
+    (std::memcmp(&(token), &(H5O_TOKEN_UNDEF), sizeof(H5O_token_t)) == 0)
+#endif
+#if !H5_VERSION_GE(1, 12, 0) || defined(H5_USE_110_API)
 typedef haddr_t H5O_token_t;
 #define H5O_TOKEN_UNDEF HADDR_UNDEF
 #define H5O_IS_TOKEN_UNDEF(tok) ((tok) == HADDR_UNDEF)
